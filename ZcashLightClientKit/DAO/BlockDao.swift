@@ -10,26 +10,23 @@ import Foundation
 import SQLite
 
 protocol BlockDao {
-    
     func latestBlockHeight() throws -> BlockHeight
 }
 
 class BlockSQLDAO: BlockDao {
     
-    var db: Connection
+    var dbProvider: ConnectionProvider
     var table: Table
     var height = Expression<Int>("height")
     
-    init(dataDb: URL) throws {
-        self.db = try Connection(dataDb.absoluteString, readonly: true)
+    init(dbProvider: ConnectionProvider) throws {
+        self.dbProvider = dbProvider
         self.table = Table("Blocks")
-        
     }
     
     func latestBlockHeight() throws -> BlockHeight {
-       try db.scalar(table.select(height.max)) ?? BlockHeight.empty()
+        try dbProvider.connection().scalar(table.select(height.max)) ?? BlockHeight.empty()
     }
-    
 }
 
 extension BlockSQLDAO: BlockRepository {

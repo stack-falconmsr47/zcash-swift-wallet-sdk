@@ -8,14 +8,14 @@
 
 import Foundation
 
-public struct ZcashCompactBlock {
-    var height: BlockHeight
-    var data: Data
+public struct ZcashCompactBlock: CompactBlockEntity {
+    public var height: BlockHeight
+    public var data: Data
 }
 
 extension ZcashCompactBlock: Encodable { }
 
-protocol CompactBlockStoring {
+protocol CompactBlockRepository {
     
     /**
      Gets the highest block that is currently stored.
