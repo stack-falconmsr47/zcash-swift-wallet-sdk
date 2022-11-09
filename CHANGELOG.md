@@ -1,3 +1,85 @@
+# Summary of 0.17.0-beta
+
+- [#321] Validate UA
+- [#384] Adopt Type Safe Memos in the FFI and SDK
+- [#355] Update lib.rs to lastest librustzcash master
+- [#373] Demo App shows ZEC balances in scientific notation
+- [#380] One of the initAccountsTable() is dead code (except for tests) 
+- [#374] XCTest don't load Resources from the module's bundle
+- [#375] User can't go twice in a row to SendFundsViewController
+- [#490] Rebase long dated PRs on top of the feature branches
+- [#510] Change references of Shielded address to Sapling Address
+- [#511] Derivation functions should only return a single resul
+- [#512] Remove derivation of t-address from pubkey
+- [#520] Use UA Test Vector for Recipient Test
+- [#544] Change Demo App to use USK and new rolling addresses
+- [#602] Improve error logging for InitializerError and RustWeldingError
+- [#579] Fix database lock
+- [#595] Update Travis to use Xcode 14
+- [#592] Fix various tests and deleted some that are not useful anymore
+- [#523] Make a CompactBlockProcessor an Actor
+- [#593] Fix testSmallDownloadAsync test
+- [#577] Fix: reduce batch size when reaching increased load part of the chain
+- [#575] make Memo and MemoBytes parameters nullable so they can be omitted 
+when sending to transparent receivers.
+- commit `1979e41` Fix pre populated Db to have transactions from darksidewalletd seed
+- commit `a483537` Ensure that the persisted test database has had migrations applied.
+- commit `1273d30` Clarify & make regular how migrations are applied.
+- commit `78856c6` Fix: successive launches of the application fail because the closed range of the migrations to apply would be invalid (lower range > that upper range)
+- commit `7847a71` Fix incorrect encoding of optional strings in PendingTransaction.
+- commit `789cf01` Add Fee field to Transaction, ConfirmedTransaction, ReceivedTransactions and Pen dingTransactions. Update Notes DAOs with new fields
+- commit `849083f` Fix UInt32 conversions to SQL in PendingTransactionDao
+- commit `fae15ce` Fix sent_notes.to_address column reference.
+- commit `23f1f5d` Merge pull request #562 from zcash/fix_UnifiedTypecodesTests
+- commit `30a9c06` Replace `db.run` with `db.execute` to fix migration issues
+- commit `0fbf90d` Add migration to re-create pending_transactions table with nullable columns.
+- commit `36932a2` Use PendingTransactionEntity.internalAccount for shielding.
+- commit `f5d7aa0` Modify PendingTransactionEntity to be able to represent internal shielding tx.
+- [#561] Fix unified typecodes tests
+- [#530] Implement ability to extract available typecodes from UA
+# 0.17.0-beta.rc1
+- Added Checkpoints
+
+Mainnet
+````
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1852500.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1855000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1857500.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1860000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1862500.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1865000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1867500.json
+Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1870000.json
+````
+Testnet
+````
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2020000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2030000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2040000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2050000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2060000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2070000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2080000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2090000.json
+Sources/ZcashLightClientKit/Resources/checkpoints/testnet/2100000.json
+````
+
+# 0.17.0-alpha.5
+- point to libzcashlc 0.1.0-beta.3. This fixes an issue spending change notes 
+# 0.17.0-alpha.4
+- point to libzcashlc 0.1.0-beta.2
+
+# 0.17.0-alpha.3
+- [#602] Improve error logging for InitializerError and RustWeldingError
+
+# 0.17.0-alpha.2
+- [#579] Fix database lock
+- [#592] Fix various tests and deleted some that are not useful anymore
+- [#581] getTransparentBalanceForAccount error not handled
+
+# 0.17.0-alpha.1
+See MIGRATING.md
+
 # 0.16-13-beta
 - [#597] SDK does not build with SQLite 0.14
 # 0.16.12-beta
@@ -28,7 +110,7 @@ Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1830000.json
 ````
 # 0.16.10-beta
 - [#532] [0.16.x-beta] Download does not stop correctly
-    
+
 Issue Reported:
 
 When the synchronizer is stopped, the processor does not cancel
@@ -48,6 +130,7 @@ Mainnet
 Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1807500.json
 Sources/ZcashLightClientKit/Resources/checkpoints/mainnet/1810000.json
 ````
+
 # 0.16.9-beta
 Checkpoints added:
 Mainnet
