@@ -32,6 +32,7 @@ public enum CompactBlockProcessorError: Error {
     case saplingActivationMismatch(expected: BlockHeight, found: BlockHeight)
     case unknown
     case rewindAttemptWhileProcessing
+    case wipeAttemptWhileProcessing
 }
 
 /**
@@ -57,15 +58,13 @@ public enum CompactBlockProcessorNotificationKey {
 }
 
 public enum CompactBlockProgress {
-    case download(_ progress: BlockProgress)
-    case validate
-    case scan(_ progress: BlockProgress)
+    case syncing(_ progress: BlockProgress)
     case enhance(_ progress: EnhancementStreamProgress)
     case fetch
     
     public var progress: Float {
         switch self {
-        case .download(let blockProgress), .scan(let blockProgress):
+        case .syncing(let blockProgress):
             return blockProgress.progress
         case .enhance(let enhancementProgress):
             return enhancementProgress.progress
@@ -76,7 +75,7 @@ public enum CompactBlockProgress {
     
     public var progressHeight: BlockHeight? {
         switch self {
-        case .download(let blockProgress), .scan(let blockProgress):
+        case .syncing(let blockProgress):
             return blockProgress.progressHeight
         case .enhance(let enhancementProgress):
             return enhancementProgress.lastFoundTransaction?.minedHeight
@@ -86,7 +85,7 @@ public enum CompactBlockProgress {
     }
     
     public var blockDate: Date? {
-        if case .enhance(let enhancementProgress) = self, let time = enhancementProgress.lastFoundTransaction?.blockTimeInSeconds {
+        if case .enhance(let enhancementProgress) = self, let time = enhancementProgress.lastFoundTransaction?.blockTime {
             return Date(timeIntervalSince1970: time)
         }
         
@@ -95,7 +94,7 @@ public enum CompactBlockProgress {
     
     public var targetHeight: BlockHeight? {
         switch self {
-        case .download(let blockProgress), .scan(let blockProgress):
+        case .syncing(let blockProgress):
             return blockProgress.targetHeight
         default:
             return nil
@@ -110,14 +109,14 @@ protocol EnhancementStreamDelegate: AnyObject {
 public protocol EnhancementProgress {
     var totalTransactions: Int { get }
     var enhancedTransactions: Int { get }
-    var lastFoundTransaction: ConfirmedTransactionEntity? { get }
+    var lastFoundTransaction: ZcashTransaction.Overview? { get }
     var range: CompactBlockRange { get }
 }
 
 public struct EnhancementStreamProgress: EnhancementProgress {
     public var totalTransactions: Int
     public var enhancedTransactions: Int
-    public var lastFoundTransaction: ConfirmedTransactionEntity?
+    public var lastFoundTransaction: ZcashTransaction.Overview?
     public var range: CompactBlockRange
     
     public var progress: Float {
@@ -139,20 +138,10 @@ public extension Notification.Name {
     static let blockProcessorStatusChanged = Notification.Name(rawValue: "CompactBlockProcessorStatusChanged")
 
     /**
-    Notification sent when a compact block processor starts downloading
+    Notification sent when a compact block processor starts syncing
     */
+    static let blockProcessorStartedSyncing = Notification.Name(rawValue: "CompactBlockProcessorStartedSyncing")
 
-    static let blockProcessorStartedDownloading = Notification.Name(rawValue: "CompactBlockProcessorStartedDownloading")
-    /**
-    Notification sent when the compact block processor starts validating the chain state
-    */
-
-    static let blockProcessorStartedValidating = Notification.Name(rawValue: "CompactBlockProcessorStartedValidating")
-    /**
-    Notification sent when the compact block processor starts scanning blocks from the cache
-    */
-    static let blockProcessorStartedScanning = Notification.Name(rawValue: "CompactBlockProcessorStartedScanning")
-    
     /**
     Notification sent when the compact block processor stop() method is called
     */
@@ -213,19 +202,17 @@ public extension Notification.Name {
     static let blockProcessorConnectivityStateChanged = Notification.Name("CompactBlockProcessorConnectivityStateChanged")
 }
 
-
 /// The compact block processor is in charge of orchestrating the download and caching of compact blocks from a LightWalletEndpoint
 /// when started the processor downloads does a download - validate - scan cycle until it reaches latest height on the blockchain.
-public actor CompactBlockProcessor {
-
+actor CompactBlockProcessor {
     /// Compact Block Processor configuration
     ///
-    /// Property: cacheDbPath absolute file path of the DB where raw, unprocessed compact blocks are stored.
-    /// Property: dataDbPath absolute file path of the DB where all information derived from the cache DB is stored.
-    /// Property: spendParamsURL absolute file path of the sapling-spend.params file
-    /// Property: outputParamsURL absolute file path of the sapling-output.params file
-    public struct Configuration {
-        public var cacheDb: URL
+    /// - parameter fsBlockCacheRoot: absolute root path where the filesystem block cache will be stored.
+    /// - parameter dataDb: absolute file path of the DB where all information derived from the cache DB is stored.
+    /// - parameter spendParamsURL: absolute file path of the sapling-spend.params file
+    /// - parameter outputParamsURL: absolute file path of the sapling-output.params file
+    struct Configuration {
+        public var fsBlockCacheRoot: URL
         public var dataDb: URL
         public var spendParamsURL: URL
         public var outputParamsURL: URL
@@ -233,18 +220,20 @@ public actor CompactBlockProcessor {
         public var scanningBatchSize = ZcashSDK.DefaultScanningBatch
         public var retries = ZcashSDK.defaultRetries
         public var maxBackoffInterval = ZcashSDK.defaultMaxBackOffInterval
+        public var maxReorgSize = ZcashSDK.maxReorgSize
         public var rewindDistance = ZcashSDK.defaultRewindDistance
         public var walletBirthday: BlockHeight
         public private(set) var downloadBufferSize: Int = 10
         private(set) var network: ZcashNetwork
         private(set) var saplingActivation: BlockHeight
-
-        public var blockPollInterval: TimeInterval {
+        private(set) var cacheDbURL: URL?
+        var blockPollInterval: TimeInterval {
             TimeInterval.random(in: ZcashSDK.defaultPollInterval / 2 ... ZcashSDK.defaultPollInterval * 1.5)
         }
         
         init (
-            cacheDb: URL,
+            cacheDbURL: URL? = nil,
+            fsBlockCacheRoot: URL,
             dataDb: URL,
             spendParamsURL: URL,
             outputParamsURL: URL,
@@ -256,7 +245,7 @@ public actor CompactBlockProcessor {
             saplingActivation: BlockHeight,
             network: ZcashNetwork
         ) {
-            self.cacheDb = cacheDb
+            self.fsBlockCacheRoot = fsBlockCacheRoot
             self.dataDb = dataDb
             self.spendParamsURL = spendParamsURL
             self.outputParamsURL = outputParamsURL
@@ -267,50 +256,45 @@ public actor CompactBlockProcessor {
             self.rewindDistance = rewindDistance
             self.walletBirthday = walletBirthday
             self.saplingActivation = saplingActivation
+            self.cacheDbURL = cacheDbURL
+            assert(downloadBatchSize >= scanningBatchSize)
         }
         
-        public init(
-            cacheDb: URL,
+        init(
+            fsBlockCacheRoot: URL,
             dataDb: URL,
             spendParamsURL: URL,
             outputParamsURL: URL,
             walletBirthday: BlockHeight,
             network: ZcashNetwork
         ) {
-            self.cacheDb = cacheDb
+            self.fsBlockCacheRoot = fsBlockCacheRoot
             self.dataDb = dataDb
             self.spendParamsURL = spendParamsURL
             self.outputParamsURL = outputParamsURL
             self.walletBirthday = walletBirthday
             self.saplingActivation = network.constants.saplingActivationHeight
             self.network = network
+            self.cacheDbURL = nil
+
+            assert(downloadBatchSize >= scanningBatchSize)
         }
     }
 
     /**
     Represents the possible states of a CompactBlockProcessor
     */
-    public enum State {
+    enum State {
         /**
         connected and downloading blocks
         */
-        case downloading
+        case syncing
         
         /**
         was doing something but was paused
         */
         case stopped
 
-        /**
-        processor is validating
-        */
-        case validating
-
-        /**
-        processor is scanning
-        */
-        case scanning
-        
         /**
         Processor is Enhancing transactions
         */
@@ -324,7 +308,7 @@ public actor CompactBlockProcessor {
         /**
         was processing but erred
         */
-        case error(_ e: Error)
+        case error(_ error: Error)
 
         /// Download sapling param files if needed.
         case handlingSaplingFiles
@@ -335,7 +319,7 @@ public actor CompactBlockProcessor {
         case synced
     }
     
-    public internal(set) var state: State = .stopped {
+    var state: State = .stopped {
         didSet {
             transitionState(from: oldValue, to: self.state)
         }
@@ -361,9 +345,12 @@ public actor CompactBlockProcessor {
         }
     }
 
+    let blockDownloaderService: BlockDownloaderService
+    let blockDownloader: BlockDownloader
+    let blockValidator: BlockValidator
+
     var service: LightWalletService
-    private(set) var downloader: CompactBlockDownloading
-    var storage: CompactBlockStorage
+    var storage: CompactBlockRepository
     var transactionRepository: TransactionRepository
     var accountRepository: AccountRepository
     var rustBackend: ZcashRustBackendWelding.Type
@@ -377,7 +364,7 @@ public actor CompactBlockProcessor {
         config.retries
     }
     
-    private var batchSize: BlockHeight {
+    var batchSize: BlockHeight {
         BlockHeight(self.config.downloadBatchSize)
     }
 
@@ -388,12 +375,12 @@ public actor CompactBlockProcessor {
     /// Initializes a CompactBlockProcessor instance
     /// - Parameters:
     ///  - service: concrete implementation of `LightWalletService` protocol
-    ///  - storage: concrete implementation of `CompactBlockStorage` protocol
+    ///  - storage: concrete implementation of `CompactBlockRepository` protocol
     ///  - backend: a class that complies to `ZcashRustBackendWelding`
     ///  - config: `Configuration` struct for this processor
     init(
         service: LightWalletService,
-        storage: CompactBlockStorage,
+        storage: CompactBlockRepository,
         backend: ZcashRustBackendWelding.Type,
         config: Configuration
     ) {
@@ -412,13 +399,13 @@ public actor CompactBlockProcessor {
     /// Initializes a CompactBlockProcessor instance from an Initialized object
     /// - Parameters:
     ///     - initializer: an instance that complies to CompactBlockDownloading protocol
-    public init(initializer: Initializer) {
+    init(initializer: Initializer) {
         self.init(
             service: initializer.lightWalletService,
             storage: initializer.storage,
             backend: initializer.rustBackend,
             config: Configuration(
-                cacheDb: initializer.cacheDbURL,
+                fsBlockCacheRoot: initializer.fsBlockDbRoot,
                 dataDb: initializer.dataDbURL,
                 spendParamsURL: initializer.spendParamsURL,
                 outputParamsURL: initializer.outputParamsURL,
@@ -435,14 +422,31 @@ public actor CompactBlockProcessor {
     
     internal init(
         service: LightWalletService,
-        storage: CompactBlockStorage,
+        storage: CompactBlockRepository,
         backend: ZcashRustBackendWelding.Type,
         config: Configuration,
         repository: TransactionRepository,
         accountRepository: AccountRepository
     ) {
+        let blockDownloaderService = BlockDownloaderServiceImpl(service: service, storage: storage)
+        let blockDownloader = BlockDownloaderImpl(
+            service: service,
+            downloaderService: blockDownloaderService,
+            storage: storage,
+            internalSyncProgress: internalSyncProgress
+        )
+
+        self.blockDownloaderService = blockDownloaderService
+        self.blockDownloader = blockDownloader
+
+        let blockValidatorConfig = BlockValidatorConfig(
+            fsBlockCacheRoot: config.fsBlockCacheRoot,
+            dataDB: config.dataDb,
+            networkType: config.network.networkType
+        )
+        self.blockValidator = BlockValidatorImpl(config: blockValidatorConfig, rustBackend: backend)
+
         self.service = service
-        self.downloader = CompactBlockDownloader(service: service, storage: storage)
         self.rustBackend = backend
         self.storage = storage
         self.config = config
@@ -493,7 +497,7 @@ public actor CompactBlockProcessor {
     /// triggers the blockProcessorStartedDownloading notification
     ///
     /// - Important: subscribe to the notifications before calling this method
-    public func start(retry: Bool = false) async {
+    func start(retry: Bool = false) async {
         if retry {
             self.retryAttempts = 0
             self.processingError = nil
@@ -503,9 +507,9 @@ public actor CompactBlockProcessor {
 
         guard shouldStart else {
             switch self.state {
-            case .error(let e):
+            case .error(let error):
                 // max attempts have been reached
-                LoggerProxy.info("max retry attempts reached with error: \(e)")
+                LoggerProxy.info("max retry attempts reached with error: \(error)")
                 notifyError(CompactBlockProcessorError.maxAttemptsReached(attempts: self.maxAttempts))
                 state = .stopped
             case .stopped:
@@ -516,11 +520,19 @@ public actor CompactBlockProcessor {
                 // max attempts have been reached
                 LoggerProxy.warn("max retry attempts reached on synced state, this indicates malfunction")
                 notifyError(CompactBlockProcessorError.maxAttemptsReached(attempts: self.maxAttempts))
-            case .downloading, .validating, .scanning, .enhancing, .fetching, .handlingSaplingFiles:
+            case .syncing, .enhancing, .fetching, .handlingSaplingFiles:
                 LoggerProxy.debug("Warning: compact block processor was started while busy!!!!")
-                self.`needsToStartScanningWhenStopped` = true
+                self.needsToStartScanningWhenStopped = true
             }
             return
+        }
+
+        do {
+            if let legacyCacheDbURL = self.config.cacheDbURL {
+                try await self.migrateCacheDb(legacyCacheDbURL)
+            }
+        } catch {
+            await self.fail(error)
         }
 
         await self.nextBatch()
@@ -531,7 +543,7 @@ public actor CompactBlockProcessor {
 
     Note: retry count is reset
     */
-    public func stop() {
+    func stop() {
         self.backoffTimer?.invalidate()
         self.backoffTimer = nil
 
@@ -540,13 +552,11 @@ public actor CompactBlockProcessor {
         self.retryAttempts = 0
     }
 
-    /**
-    Rewinds to provided height.
-    If nil is provided, it will rescan to nearest height (quick rescan)
-
-    If this is called while sync is in progress then `CompactBlockProcessorError.rewindAttemptWhileProcessing` is throwed.
-    */
-    public func rewindTo(_ height: BlockHeight?) async throws -> BlockHeight {
+    /// Rewinds to provided height.
+    /// - Parameter height: height to rewind to. If nil is provided, it will rescan to nearest height (quick rescan)
+    ///
+    /// - Note: If this is called while sync is in progress then `CompactBlockProcessorError.rewindAttemptWhileProcessing` is thrown.
+    func rewindTo(_ height: BlockHeight?) async throws -> BlockHeight {
         guard shouldStart else { throw CompactBlockProcessorError.rewindAttemptWhileProcessing }
 
         let lastDownloaded = await internalSyncProgress.latestDownloadedBlockHeight
@@ -565,7 +575,7 @@ public actor CompactBlockProcessor {
             throw error
         }
 
-        // FIXME: this should be done on the rust layer
+        // FIXME: [#719] this should be done on the rust layer, https://github.com/zcash/ZcashLightClientKit/issues/719
         let rewindHeight = max(Int32(nearestHeight - 1), Int32(config.walletBirthday))
         guard rustBackend.rewindToHeight(dbData: config.dataDb, height: rewindHeight, networkType: self.config.network.networkType) else {
             let error = rustBackend.lastError() ?? RustWeldingError.genericError(message: "unknown error rewinding to height \(height)")
@@ -575,11 +585,27 @@ public actor CompactBlockProcessor {
 
         // clear cache
         let rewindBlockHeight = BlockHeight(rewindHeight)
-        try downloader.rewind(to: rewindBlockHeight)
+        try blockDownloaderService.rewind(to: rewindBlockHeight)
         await internalSyncProgress.rewind(to: rewindBlockHeight)
 
         self.lastChainValidationFailure = nil
         return rewindBlockHeight
+    }
+
+    func wipe() async throws {
+        switch self.state {
+        case .syncing, .enhancing, .fetching, .handlingSaplingFiles:
+            throw CompactBlockProcessorError.wipeAttemptWhileProcessing
+        case .stopped, .error, .synced:
+            break
+        }
+
+        state = .stopped
+
+        try await self.storage.clear()
+        await internalSyncProgress.rewind(to: 0)
+
+        wipeLegacyCacheDbIfNeeded()
     }
 
     func validateServer() async {
@@ -606,35 +632,30 @@ public actor CompactBlockProcessor {
         
         cancelableTask = Task(priority: .userInitiated) {
             do {
+                let totalProgressRange = computeTotalProgressRange(from: ranges)
+
                 LoggerProxy.debug("""
                 Syncing with ranges:
-                downloadRange:  \(ranges.downloadRange?.lowerBound ?? -1)...\(ranges.downloadRange?.upperBound ?? -1)
-                scanRange:      \(ranges.scanRange?.lowerBound ?? -1)...\(ranges.scanRange?.upperBound ?? -1)
-                enhanceRange:   \(ranges.enhanceRange?.lowerBound ?? -1)...\(ranges.enhanceRange?.upperBound ?? -1)
-                fetchUTXORange: \(ranges.fetchUTXORange?.lowerBound ?? -1)...\(ranges.fetchUTXORange?.upperBound ?? -1)
+                downloaded but not scanned: \
+                \(ranges.downloadedButUnscannedRange?.lowerBound ?? -1)...\(ranges.downloadedButUnscannedRange?.upperBound ?? -1)
+                download and scan:          \(ranges.downloadAndScanRange?.lowerBound ?? -1)...\(ranges.downloadAndScanRange?.upperBound ?? -1)
+                enhance range:              \(ranges.enhanceRange?.lowerBound ?? -1)...\(ranges.enhanceRange?.upperBound ?? -1)
+                fetchUTXO range:            \(ranges.fetchUTXORange?.lowerBound ?? -1)...\(ranges.fetchUTXORange?.upperBound ?? -1)
+                total progress range:       \(totalProgressRange.lowerBound)...\(totalProgressRange.upperBound)
                 """)
 
                 var anyActionExecuted = false
 
-                try storage.createTable()
+                try storage.create()
 
-                if let range = ranges.downloadRange {
-                    anyActionExecuted = true
-                    LoggerProxy.debug("Downloading with range: \(range.lowerBound)...\(range.upperBound)")
-
-                    try await compactBlockStreamDownload(
-                        blockBufferSize: config.downloadBufferSize,
-                        startHeight: range.lowerBound,
-                        targetHeight: range.upperBound
-                    )
-
-                    try await compactBlockValidation()
+                if let range = ranges.downloadedButUnscannedRange {
+                    LoggerProxy.debug("Starting scan with downloaded but not scanned blocks with range: \(range.lowerBound)...\(range.upperBound)")
+                    try await scanBlocks(at: range, totalProgressRange: totalProgressRange)
                 }
 
-                if let range = ranges.scanRange {
-                    anyActionExecuted = true
-                    LoggerProxy.debug("Scanning with range: \(range.lowerBound)...\(range.upperBound)")
-                    try await compactBlockBatchScanning(range: range)
+                if let range = ranges.downloadAndScanRange {
+                    LoggerProxy.debug("Starting sync with range: \(range.lowerBound)...\(range.upperBound)")
+                    try await downloadAndScanBlocks(at: range, totalProgressRange: totalProgressRange)
                 }
 
                 if let range = ranges.enhanceRange {
@@ -650,33 +671,124 @@ public actor CompactBlockProcessor {
                 }
 
                 try await handleSaplingParametersIfNeeded()
-                try await removeCacheDB()
-                
+                try await clearCompactBlockCache()
+
                 if !Task.isCancelled {
                     await processBatchFinished(height: anyActionExecuted ? ranges.latestBlockHeight : nil)
                 }
             } catch {
                 LoggerProxy.error("Sync failed with error: \(error)")
 
-                if !(Task.isCancelled) {
-                    await fail(error)
-                } else {
+                if Task.isCancelled {
+                    LoggerProxy.info("processing cancelled.")
                     state = .stopped
                     if needsToStartScanningWhenStopped {
                         await nextBatch()
+                    }
+                } else {
+                    if case BlockValidatorError.validationFailed(let height) = error {
+                        await validationFailed(at: height)
+                    } else {
+                        LoggerProxy.error("processing failed with error: \(error)")
+                        await fail(error)
                     }
                 }
             }
         }
     }
-    
-    func calculateProgress(start: BlockHeight, current: BlockHeight, latest: BlockHeight) -> Float {
-        let totalBlocks = Float(abs(latest - start))
-        let completed = Float(abs(current - start))
-        let progress = completed / totalBlocks
-        return progress
+
+    private func downloadAndScanBlocks(at range: CompactBlockRange, totalProgressRange: CompactBlockRange) async throws {
+        let downloadStream = try await blockDownloader.compactBlocksDownloadStream(
+            startHeight: range.lowerBound,
+            targetHeight: range.upperBound
+        )
+
+        // Divide `range` by `batchSize` and compute how many time do we need to run to download and scan all the blocks.
+        // +1 must be done here becase `range` is closed range. So even if upperBound and lowerBound are same there is one block to sync.
+        let blocksCountToSync = (range.upperBound - range.lowerBound) + 1
+        var loopsCount = blocksCountToSync / batchSize
+        if blocksCountToSync % batchSize != 0 {
+            loopsCount += 1
+        }
+
+        for i in 0..<loopsCount {
+            let processingRange = computeSingleLoopDownloadRange(fullRange: range, loopCounter: i, batchSize: batchSize)
+
+            LoggerProxy.debug("Sync loop #\(i + 1) range: \(processingRange.lowerBound)...\(processingRange.upperBound)")
+
+            try await blockDownloader.downloadAndStoreBlocks(
+                using: downloadStream,
+                at: processingRange,
+                maxBlockBufferSize: config.downloadBufferSize,
+                totalProgressRange: totalProgressRange
+            )
+
+            do {
+                try await blockValidator.validate()
+            } catch {
+                guard let validationError = error as? BlockValidatorError else {
+                    LoggerProxy.error("Block validation failed with generic error: \(error)")
+                    throw error
+                }
+
+                switch validationError {
+                case .validationFailed:
+                    throw error
+
+                case .failedWithError(let genericError):
+                    throw genericError
+
+                case .failedWithUnknownError:
+                    LoggerProxy.error("validation failed without a specific error")
+                    throw CompactBlockProcessorError.generalError(message: "validation failed without a specific error")
+                }
+            }
+
+            try await scanBlocks(at: processingRange, totalProgressRange: totalProgressRange)
+            try await clearCompactBlockCache()
+
+            let progress = BlockProgress(
+                startHeight: totalProgressRange.lowerBound,
+                targetHeight: totalProgressRange.upperBound,
+                progressHeight: processingRange.upperBound
+            )
+            notifyProgress(.syncing(progress))
+        }
     }
-    
+
+    /*
+    Here range for one batch is computed. For example if we want to sync blocks 0...1000 with batchSize 100 we want to generage blocks like
+    this:
+    0...99
+    100...199
+    200...299
+    300...399
+    ...
+    900...999
+    1000...1000
+    */
+    func computeSingleLoopDownloadRange(fullRange: CompactBlockRange, loopCounter: Int, batchSize: BlockHeight) -> CompactBlockRange {
+        let lowerBound = fullRange.lowerBound + (loopCounter * batchSize)
+        let upperBound = min(fullRange.lowerBound + ((loopCounter + 1) * batchSize) - 1, fullRange.upperBound)
+        return lowerBound...upperBound
+    }
+
+    /// It may happen that sync process start with syncing blocks that were downloaded but not synced in previous run of the sync process. This
+    /// methods analyses what must be done and computes range that should be used to compute reported progress.
+    private func computeTotalProgressRange(from syncRanges: SyncRanges) -> CompactBlockRange {
+        guard syncRanges.downloadedButUnscannedRange != nil || syncRanges.downloadAndScanRange != nil else {
+            // In this case we are sure that no downloading or scanning happens so this returned range won't be even used. And it's easier to return
+            // this "fake" range than to handle nil.
+            return 0...0
+        }
+
+        // Thanks to guard above we can be sure that one of these two ranges is not nil.
+        let lowerBound = syncRanges.downloadedButUnscannedRange?.lowerBound ?? syncRanges.downloadAndScanRange?.lowerBound ?? 0
+        let upperBound = syncRanges.downloadAndScanRange?.upperBound ?? syncRanges.downloadedButUnscannedRange?.upperBound ?? 0
+
+        return lowerBound...upperBound
+    }
+
     func notifyProgress(_ progress: CompactBlockProgress) {
         var userInfo: [AnyHashable: Any] = [:]
         userInfo[CompactBlockProcessorNotificationKey.progress] = progress
@@ -690,7 +802,7 @@ public actor CompactBlockProcessor {
         )
     }
     
-    func notifyTransactions(_ txs: [ConfirmedTransactionEntity], in range: BlockRange) {
+    func notifyTransactions(_ txs: [ZcashTransaction.Overview], in range: BlockRange) {
         NotificationSender.default.post(
             name: .blockProcessorFoundTransactions,
             object: self,
@@ -712,7 +824,7 @@ public actor CompactBlockProcessor {
 
     func severeFailure(_ error: Error) {
         cancelableTask?.cancel()
-        LoggerProxy.error("show stoppper failure: \(error)")
+        LoggerProxy.error("show stopper failure: \(error)")
         self.backoffTimer?.invalidate()
         self.retryAttempts = config.retries
         self.processingError = error
@@ -721,7 +833,7 @@ public actor CompactBlockProcessor {
     }
 
     func fail(_ error: Error) async {
-        // todo specify: failure
+        // TODO: [#713] specify: failure. https://github.com/zcash/ZcashLightClientKit/issues/713
         LoggerProxy.error("\(error)")
         cancelableTask?.cancel()
         self.retryAttempts += 1
@@ -760,8 +872,8 @@ public actor CompactBlockProcessor {
     }
 
     private func validateConfiguration() throws {
-        guard FileManager.default.isReadableFile(atPath: config.cacheDb.absoluteString) else {
-            throw CompactBlockProcessorError.missingDbPath(path: config.cacheDb.absoluteString)
+        guard FileManager.default.isReadableFile(atPath: config.fsBlockCacheRoot.absoluteString) else {
+            throw CompactBlockProcessorError.missingDbPath(path: config.fsBlockCacheRoot.absoluteString)
         }
 
         guard FileManager.default.isReadableFile(atPath: config.dataDb.absoluteString) else {
@@ -770,11 +882,11 @@ public actor CompactBlockProcessor {
     }
 
     private func nextBatch() async {
-        state = .downloading
+        state = .syncing
         do {
             let nextState = try await NextStateHelper.nextStateAsync(
                 service: self.service,
-                downloader: self.downloader,
+                downloaderService: blockDownloaderService,
                 transactionRepository: transactionRepository,
                 config: self.config,
                 rustBackend: self.rustBackend,
@@ -804,7 +916,6 @@ public actor CompactBlockProcessor {
 
         // register latest failure
         self.lastChainValidationFailure = height
-        self.consecutiveChainValidationErrors += 1
         
         // rewind
         let rewindHeight = determineLowerBound(
@@ -813,13 +924,15 @@ public actor CompactBlockProcessor {
             walletBirthday: self.config.walletBirthday
         )
 
-        guard rustBackend.rewindToHeight(dbData: config.dataDb, height: Int32(rewindHeight), networkType: self.config.network.networkType) else {
+        self.consecutiveChainValidationErrors += 1
+
+            guard rustBackend.rewindToHeight(dbData: config.dataDb, height: Int32(rewindHeight), networkType: self.config.network.networkType) else {
             await fail(rustBackend.lastError() ?? RustWeldingError.genericError(message: "unknown error rewinding to height \(height)"))
             return
         }
         
         do {
-            try downloader.rewind(to: rewindHeight)
+            try blockDownloaderService.rewind(to: rewindHeight)
             await internalSyncProgress.rewind(to: rewindHeight)
             
             // notify reorg
@@ -867,10 +980,8 @@ public actor CompactBlockProcessor {
         )
     }
 
-    private func removeCacheDB() async throws {
-        storage.closeDBConnection()
-        try FileManager.default.removeItem(at: config.cacheDb)
-        try storage.createTable()
+    private func clearCompactBlockCache() async throws {
+        try await storage.clear()
         LoggerProxy.info("Cache removed")
     }
     
@@ -885,12 +996,12 @@ public actor CompactBlockProcessor {
                     guard let self = self else { return }
                     if await self.shouldStart {
                         LoggerProxy.debug(
-                                """
-                                Timer triggered: Starting compact Block processor!.
-                                Processor State: \(await self.state)
-                                latestHeight: \(try await self.transactionRepository.lastScannedHeight())
-                                attempts: \(await self.retryAttempts)
-                                """
+                            """
+                            Timer triggered: Starting compact Block processor!.
+                            Processor State: \(await self.state)
+                            latestHeight: \(try await self.transactionRepository.lastScannedHeight())
+                            attempts: \(await self.retryAttempts)
+                            """
                         )
                         await self.start()
                     } else if await self.maxAttemptsReached {
@@ -919,25 +1030,21 @@ public actor CompactBlockProcessor {
         )
         
         switch newValue {
-        case .downloading:
-            NotificationSender.default.post(name: Notification.Name.blockProcessorStartedDownloading, object: self)
-        case .synced:
-            // transition to this state is handled by `processingFinished(height: BlockHeight)`
-            break
         case .error(let err):
             notifyError(err)
-        case .scanning:
-            NotificationSender.default.post(name: Notification.Name.blockProcessorStartedScanning, object: self)
         case .stopped:
             NotificationSender.default.post(name: Notification.Name.blockProcessorStopped, object: self)
-        case .validating:
-            NotificationSender.default.post(name: Notification.Name.blockProcessorStartedValidating, object: self)
         case .enhancing:
             NotificationSender.default.post(name: Notification.Name.blockProcessorStartedEnhancing, object: self)
         case .fetching:
             NotificationSender.default.post(name: Notification.Name.blockProcessorStartedFetching, object: self)
         case .handlingSaplingFiles:
             NotificationSender.default.post(name: Notification.Name.blockProcessorHandlingSaplingFiles, object: self)
+        case .synced:
+            // transition to this state is handled by `processingFinished(height: BlockHeight)`
+            break
+        case .syncing:
+            NotificationSender.default.post(name: Notification.Name.blockProcessorStartedSyncing, object: self)
         }
     }
 
@@ -948,17 +1055,17 @@ public actor CompactBlockProcessor {
             userInfo: [CompactBlockProcessorNotificationKey.error: mapError(err)]
         )
     }
-    // TODO: encapsulate service errors better
+    // TODO: [#713] encapsulate service errors better, https://github.com/zcash/ZcashLightClientKit/issues/713
 }
 
-public extension CompactBlockProcessor.Configuration {
+extension CompactBlockProcessor.Configuration {
     /**
     Standard configuration for most compact block processors
     */
     static func standard(for network: ZcashNetwork, walletBirthday: BlockHeight) -> CompactBlockProcessor.Configuration {
         let pathProvider = DefaultResourceProvider(network: network)
         return CompactBlockProcessor.Configuration(
-            cacheDb: pathProvider.cacheDbURL,
+            fsBlockCacheRoot: pathProvider.fsCacheURL,
             dataDb: pathProvider.dataDbURL,
             spendParamsURL: pathProvider.spendParamsURL,
             outputParamsURL: pathProvider.outputParamsURL,
@@ -996,13 +1103,11 @@ extension CompactBlockProcessor.State: Equatable {
     public static func == (lhs: CompactBlockProcessor.State, rhs: CompactBlockProcessor.State) -> Bool {
         switch  (lhs, rhs) {
         case
-            (.downloading, .downloading),
-            (.scanning, .scanning),
-            (.validating, .validating),
+            (.syncing, .syncing),
             (.stopped, .stopped),
             (.error, .error),
             (.synced, .synced),
-            (.enhancing, enhancing),
+            (.enhancing, .enhancing),
             (.fetching, .fetching):
             return true
         default:
@@ -1012,7 +1117,7 @@ extension CompactBlockProcessor.State: Equatable {
 }
 
 extension CompactBlockProcessor {
-    public func getUnifiedAddress(accountIndex: Int) -> UnifiedAddress? {
+    func getUnifiedAddress(accountIndex: Int) -> UnifiedAddress? {
         try? rustBackend.getCurrentAddress(
             dbData: config.dataDb,
             account: Int32(accountIndex),
@@ -1020,15 +1125,15 @@ extension CompactBlockProcessor {
         )
     }
     
-    public func getSaplingAddress(accountIndex: Int) -> SaplingAddress? {
+    func getSaplingAddress(accountIndex: Int) -> SaplingAddress? {
         getUnifiedAddress(accountIndex: accountIndex)?.saplingReceiver()
     }
     
-    public func getTransparentAddress(accountIndex: Int) -> TransparentAddress? {
+    func getTransparentAddress(accountIndex: Int) -> TransparentAddress? {
         getUnifiedAddress(accountIndex: accountIndex)?.transparentReceiver()
     }
     
-    public func getTransparentBalance(accountIndex: Int) throws -> WalletBalance {
+    func getTransparentBalance(accountIndex: Int) throws -> WalletBalance {
         guard accountIndex >= 0 else {
             throw CompactBlockProcessorError.invalidAccount
         }
@@ -1038,8 +1143,9 @@ extension CompactBlockProcessor {
                 try rustBackend.getVerifiedTransparentBalance(
                     dbData: config.dataDb,
                     account: Int32(accountIndex),
-                    networkType: config.network.networkType)
-                ),
+                    networkType: config.network.networkType
+                )
+            ),
             total: Zatoshi(
                 try rustBackend.getTransparentBalance(
                     dbData: config.dataDb,
@@ -1055,7 +1161,10 @@ extension CompactBlockProcessor {
     func refreshUTXOs(tAddress: TransparentAddress, startHeight: BlockHeight) async throws -> RefreshedUTXOs {
         let dataDb = self.config.dataDb
         
-        let stream: AsyncThrowingStream<UnspentTransactionOutputEntity, Error> = downloader.fetchUnspentTransactionOutputs(tAddress: tAddress.stringEncoded, startHeight: startHeight)
+        let stream: AsyncThrowingStream<UnspentTransactionOutputEntity, Error> = blockDownloaderService.fetchUnspentTransactionOutputs(
+            tAddress: tAddress.stringEncoded,
+            startHeight: startHeight
+        )
         var utxos: [UnspentTransactionOutputEntity] = []
         
         do {
@@ -1073,7 +1182,7 @@ extension CompactBlockProcessor {
         var skipped: [UnspentTransactionOutputEntity] = []
         for utxo in utxos {
             do {
-                try self.rustBackend.putUnspentTransparentOutput(
+                if try self.rustBackend.putUnspentTransparentOutput(
                     dbData: dataDb,
                     txid: utxo.txid.bytes,
                     index: utxo.index,
@@ -1081,7 +1190,11 @@ extension CompactBlockProcessor {
                     value: Int64(utxo.valueZat),
                     height: utxo.height,
                     networkType: self.config.network.networkType
-                ) ? refreshed.append(utxo) : skipped.append(utxo)
+                ) {
+                    refreshed.append(utxo)
+                } else {
+                    skipped.append(utxo)
+                }
             } catch {
                 LoggerProxy.info("failed to put utxo - error: \(error)")
                 skipped.append(utxo)
@@ -1114,7 +1227,7 @@ extension CompactBlockProcessorError: LocalizedError {
         case .maxAttemptsReached(let attempts):
             return "Compact Block failed \(attempts) times and reached the maximum amount of retries it was set up to do"
         case .missingDbPath(let path):
-            return "CompactBlockProcessor was set up with path \(path) but thath location couldn't be reached"
+            return "CompactBlockProcessor was set up with path \(path) but that location couldn't be reached"
         case let .networkMismatch(expected, found):
             // swiftlint:disable:next line_length
             return "A server was reached, but it's targeting the wrong network Type. App Expected \(expected) but found \(found). Make sure you are pointing to the right server"
@@ -1129,6 +1242,8 @@ extension CompactBlockProcessorError: LocalizedError {
             // swiftlint:disable:next line_length
             return "The remote server you are connecting to is publishing a different branch ID \(found) than the one your App is expecting to be (\(expectedLocally)). This could be caused by your App being out of date or the server you are connecting you being either on a different network or out of date after a network upgrade."
         case .unknown: return "Unknown error occured."
+        case .wipeAttemptWhileProcessing:
+            return "Can't execute wipe while sync process is in progress."
         }
     }
 
@@ -1160,9 +1275,10 @@ extension CompactBlockProcessor: EnhancementStreamDelegate {
 
 extension CompactBlockProcessor {
     enum NextStateHelper {
+        // swiftlint:disable:next function_parameter_count
         static func nextStateAsync(
             service: LightWalletService,
-            downloader: CompactBlockDownloading,
+            downloaderService: BlockDownloaderService,
             transactionRepository: TransactionRepository,
             config: Configuration,
             rustBackend: ZcashRustBackendWelding.Type,
@@ -1180,7 +1296,9 @@ extension CompactBlockProcessor {
                     rustBackend: rustBackend
                 )
 
-                await internalSyncProgress.migrateIfNeeded(latestDownloadedBlockHeightFromCacheDB: try downloader.lastDownloadedBlockHeight())
+                let latestDownloadHeight = try downloaderService.lastDownloadedBlockHeight()
+
+                await internalSyncProgress.migrateIfNeeded(latestDownloadedBlockHeightFromCacheDB: latestDownloadHeight)
 
                 let latestBlockHeight = try service.latestBlockHeight()
                 let latestScannedHeight = try transactionRepository.lastScannedHeight()
@@ -1194,5 +1312,75 @@ extension CompactBlockProcessor {
 
             return try await task.value
         }
+    }
+}
+
+/// This extension contains asociated types and functions needed to clean up the
+/// `cacheDb` in favor of `FsBlockDb`. Once this cleanup functionality is deprecated,
+/// delete the whole extension and reference to it in other parts of the code including tests.
+extension CompactBlockProcessor {
+    public enum CacheDbMigrationError: Error {
+        case fsCacheMigrationFailedSameURL
+        case failedToDeleteLegacyDb(Error)
+        case failedToInitFsBlockDb(Error)
+        case failedToSetDownloadHeight(Error)
+    }
+
+    /// Deletes the SQLite cacheDb and attempts to initialize the fsBlockDbRoot
+    /// - parameter legacyCacheDbURL: the URL where the cache Db used to be stored.
+    /// - Throws `InitializerError.fsCacheInitFailedSameURL` when the given URL
+    /// is the same URL than the one provided as `self.fsBlockDbRoot` assuming that's a
+    /// programming error being the `legacyCacheDbURL` a sqlite database file and not a
+    /// directory. Also throws errors from initializing the fsBlockDbRoot.
+    ///
+    /// - Note: Errors from deleting the `legacyCacheDbURL` won't be throwns.
+    func migrateCacheDb(_ legacyCacheDbURL: URL) async throws {
+        guard legacyCacheDbURL != config.fsBlockCacheRoot else {
+            throw CacheDbMigrationError.fsCacheMigrationFailedSameURL
+        }
+
+        // if the URL provided is not readable, it means that the client has a reference
+        // to the cacheDb file but it has been deleted in a prior sync cycle. there's
+        // nothing to do here.
+        guard FileManager.default.isReadableFile(atPath: legacyCacheDbURL.path) else {
+            return
+        }
+
+        do {
+            // if there's a readable file at the provided URL, delete it.
+            try FileManager.default.removeItem(at: legacyCacheDbURL)
+        } catch {
+            throw CacheDbMigrationError.failedToDeleteLegacyDb(error)
+        }
+
+        // create the storage
+        do {
+            try self.storage.create()
+        } catch {
+            throw CacheDbMigrationError.failedToInitFsBlockDb(error)
+        }
+
+        // The database has been deleted, so we have adjust the internal state of the
+        // `CompactBlockProcessor` so that it doesn't rely on download heights set
+        // by a previous processing cycle.
+        do {
+            let lastScannedHeight = try self.transactionRepository.lastScannedHeight()
+
+            await internalSyncProgress.set(lastScannedHeight, .latestDownloadedBlockHeight)
+        } catch {
+            throw CacheDbMigrationError.failedToSetDownloadHeight(error)
+        }
+    }
+
+    func wipeLegacyCacheDbIfNeeded() {
+        guard let cacheDbURL = config.cacheDbURL else {
+            return
+        }
+
+        guard FileManager.default.isDeletableFile(atPath: cacheDbURL.pathExtension) else {
+            return
+        }
+
+        try? FileManager.default.removeItem(at: cacheDbURL)
     }
 }

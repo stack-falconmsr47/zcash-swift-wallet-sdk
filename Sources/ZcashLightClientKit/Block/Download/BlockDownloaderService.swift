@@ -8,14 +8,16 @@
 
 import Foundation
 
-enum CompactBlockDownloadError: Error {
+enum BlockDownloaderServiceError: Error {
     case timeout
     case generalError(error: Error)
 }
 /**
 Represents what a compact block downloaded should provide to its clients
 */
-public protocol CompactBlockDownloading {
+protocol BlockDownloaderService {
+    var storage: CompactBlockRepository { get }
+
     /**
     Downloads and stores the given block range.
     Non-Blocking
@@ -63,7 +65,7 @@ public protocol CompactBlockDownloading {
     Gets the transaction for the Id given
     - Parameter txId: Data representing the transaction Id
     */
-    func fetchTransaction(txId: Data) async throws -> TransactionEntity
+    func fetchTransaction(txId: Data) async throws -> ZcashTransaction.Fetched
 
     func fetchUnspentTransactionOutputs(tAddress: String, startHeight: BlockHeight) -> AsyncThrowingStream<UnspentTransactionOutputEntity, Error>
 
@@ -80,9 +82,9 @@ data; although, by default the SDK uses gRPC and SQL.
 - Property lightwalletService: the service used for requesting compact blocks
 - Property storage: responsible for persisting the compact blocks that are received
 */
-class CompactBlockDownloader {
+class BlockDownloaderServiceImpl {
     var lightwalletService: LightWalletService
-    private(set) var storage: CompactBlockRepository
+    let storage: CompactBlockRepository
     
     init(service: LightWalletService, storage: CompactBlockRepository) {
         self.lightwalletService = service
@@ -90,7 +92,7 @@ class CompactBlockDownloader {
     }
 }
 
-extension CompactBlockDownloader: CompactBlockDownloading {
+extension BlockDownloaderServiceImpl: BlockDownloaderService {
     func closeConnection() {
         lightwalletService.closeConnection()
     }
@@ -131,25 +133,20 @@ extension CompactBlockDownloader: CompactBlockDownloading {
             throw error
         }
     }
-    
-    func lastDownloadedBlockHeightAsync() async throws -> BlockHeight {
-        do {
-            let latestHeight = try await storage.latestHeightAsync()
-            return latestHeight
-        } catch {
-            throw CompactBlockDownloadError.generalError(error: error)
-        }
-    }
 
     func rewind(to height: BlockHeight) throws {
         try self.storage.rewind(to: height)
     }
-    
-    func lastDownloadedBlockHeight() throws -> BlockHeight {
-        try self.storage.latestHeight()
+
+    func lastDownloadedBlockHeightAsync() async -> BlockHeight {
+        await Task { self.lastDownloadedBlockHeight() }.value
+    }
+
+    func lastDownloadedBlockHeight() -> BlockHeight {
+        self.storage.latestHeight()
     }
     
-    func fetchTransaction(txId: Data) async throws -> TransactionEntity {
+    func fetchTransaction(txId: Data) async throws -> ZcashTransaction.Fetched {
         try await lightwalletService.fetchTransaction(txId: txId)
     }
 }
