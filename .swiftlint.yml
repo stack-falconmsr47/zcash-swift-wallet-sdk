@@ -3,7 +3,6 @@
 
 included:
   - Sources/ZcashLightClientKit/
-  - Tests/
   - Example/ZcashLightClientSample/ZcashLightClientSample
   - Example/ZcashLightClientSample/ZcashLightClientSampleTests
 
@@ -12,9 +11,7 @@ excluded:
   - Sources/ZcashLightClientKit/Modules/Service/GRPC/ProtoBuf/compact_formats.pb.swift
   - Sources/ZcashLightClientKit/Modules/Service/GRPC/ProtoBuf/service.pb.swift
   - Sources/ZcashLightClientKit/Modules/Service/GRPC/ProtoBuf/service.grpc.swift
-  - Tests/TestUtils/proto
-  - Tests/TestUtils/TestVector.swift
-  - Tests/OfflineTests/BirthdayTests.swift
+  - Tests/
   - ZcashLightClientKitTests/Constants.generated.swift
   - build/
   - docs/
